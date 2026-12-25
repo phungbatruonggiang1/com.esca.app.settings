@@ -1,248 +1,250 @@
-// The Settings screen: sections down the left, the chosen one on the right.
+// Settings (design board 2): the overview of every category (S0) and, once
+// one is chosen, its page beside the rail (S1–S8).
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import 'dialogs.dart';
-import 'kit/theme.dart';
-import 'kit/widgets.dart';
-import 'pages/bluetooth_page.dart';
-import 'pages/ethernet_page.dart';
-import 'pages/wifi_page.dart';
-import 'settings_backend.dart';
-import 'settings_controller.dart';
+import 'backend.dart';
+import 'kit/kit.dart';
+import 'pages/ai_android_system.dart';
+import 'pages/bluetooth.dart';
+import 'pages/cloud_power_log.dart';
+import 'pages/network.dart';
+
+enum SettingsPage { network, bluetooth, cloud, power, log, ai, android, system }
+
+const pageTitles = {
+  SettingsPage.network: 'Network',
+  SettingsPage.bluetooth: 'Bluetooth & BLE',
+  SettingsPage.cloud: 'Cloud & updates',
+  SettingsPage.power: 'Power & thermal',
+  SettingsPage.log: 'Log',
+  SettingsPage.ai: 'AI & models',
+  SettingsPage.android: 'Android',
+  SettingsPage.system: 'System',
+};
+
+/// Words that find each page from the search field.
+const pageWords = {
+  SettingsPage.network: 'network ethernet lan ip address dhcp static gateway lte modem uplink',
+  SettingsPage.bluetooth: 'bluetooth ble pair sensor dongle phone',
+  SettingsPage.cloud: 'cloud update register mqtt ota version',
+  SettingsPage.power: 'power thermal temperature mode watt junction level',
+  SettingsPage.log: 'log events faults refused export',
+  SettingsPage.ai: 'ai model gpu tensorrt inference',
+  SettingsPage.android: 'android maps play store google waydroid',
+  SettingsPage.system: 'system time zone language brightness theme about restart',
+};
+
+SettingsPage? pageFrom(String? name) => switch (name) {
+      'network' => SettingsPage.network,
+      'bluetooth' || 'ble' => SettingsPage.bluetooth,
+      'cloud' || 'updates' => SettingsPage.cloud,
+      'power' || 'thermal' => SettingsPage.power,
+      'log' || 'logs' => SettingsPage.log,
+      'ai' || 'models' => SettingsPage.ai,
+      'android' => SettingsPage.android,
+      'system' => SettingsPage.system,
+      _ => null,
+    };
+
+/// One line under each category on the overview, from the services.
+@immutable
+class Overview {
+  const Overview({this.lines = const {}, this.version});
+
+  final Map<SettingsPage, String> lines;
+  final String? version;
+}
+
+Future<Overview> loadOverview(SettingsBackend b) async {
+  final lines = <SettingsPage, String>{};
+  Future<void> line(SettingsPage p, Future<String> Function() f) async {
+    try {
+      lines[p] = await f();
+    } catch (_) {}
+  }
+
+  String? version;
+  await Future.wait([
+    line(SettingsPage.network, () async {
+      final ports = await b.lanPorts();
+      final up = ports.where((p) => p.carrier).length;
+      final modem = await b.modem();
+      return '${ports.length} × Ethernet · $up connected${modem?['present'] == true ? ' · LTE' : ''}';
+    }),
+    line(SettingsPage.bluetooth, () async {
+      final a = await b.adapter();
+      if (!a.present) return 'No adapter';
+      final paired = (await b.bleDevices()).where((d) => d.paired).length;
+      return paired == 0 ? 'Pair BLE sensors' : '$paired paired';
+    }),
+    line(SettingsPage.cloud, () async {
+      final c = await b.cloud();
+      version = (await b.system()).version;
+      final state = c == null ? 'Not running' : (c.connected ? 'Connected' : (c.registered ? 'Offline' : 'Not registered'));
+      return version == null || version!.isEmpty ? state : '$state · $version';
+    }),
+    line(SettingsPage.power, () async {
+      final h = await b.health();
+      final mode = await b.powerMode();
+      final l = await b.level();
+      return [
+        if (mode != null) mode,
+        if (h['tj_c'] != null) '${h['tj_c']!.round()} °C',
+        if (l != null) 'L${l.level}',
+      ].join(' · ');
+    }),
+    line(SettingsPage.log, () async {
+      final today = (await b.log(span: const Duration(hours: 24))).length;
+      return today == 1 ? '1 event today' : '$today events today';
+    }),
+    line(SettingsPage.ai, () async {
+      final ai = await b.ai();
+      return '${ai.models.length} models · ${ai.tensorrt == null ? 'CPU' : 'GPU'}';
+    }),
+    line(SettingsPage.android, () async => androidState(await b.android())),
+  ]);
+  lines[SettingsPage.system] = 'Time · language · about';
+  return Overview(lines: lines, version: version);
+}
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key, required this.controller, required this.onBack});
+  const SettingsScreen({super.key, required this.backend, required this.status, this.initial, this.now});
 
-  final SettingsController controller;
-  final VoidCallback onBack;
+  final SettingsBackend backend;
+  final StatusSource status;
+  final SettingsPage? initial;
+  final DateTime? now;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  StreamSubscription<PairingRequest>? _pairing;
-  bool _pairingOpen = false;
-
-  SettingsController get c => widget.controller;
+  late SettingsPage? _page = widget.initial;
+  Overview _overview = const Overview();
+  String _query = '';
 
   @override
   void initState() {
     super.initState();
-    _pairing = c.pairingRequests.listen(_onPairingRequest, onError: (_) {});
+    unawaited(loadOverview(widget.backend).then((o) {
+      if (mounted) setState(() => _overview = o);
+    }));
   }
 
-  @override
-  void dispose() {
-    _pairing?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _onPairingRequest(PairingRequest r) async {
-    if (!mounted) return;
-    if (r.kind == 'cancel') {
-      if (_pairingOpen) Navigator.of(context).pop();
-      return;
-    }
-    if (_pairingOpen) Navigator.of(context).pop(); // a new question replaces the old
-    _pairingOpen = true;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PairingDialog(request: r, answer: (accept, value) => c.answerPairing(r, accept, value)),
-    );
-    _pairingOpen = false;
-  }
+  Widget _pageBody(SettingsPage p) => switch (p) {
+        SettingsPage.network => NetworkPage(backend: widget.backend),
+        SettingsPage.bluetooth => BluetoothPage(backend: widget.backend),
+        SettingsPage.cloud => CloudPage(backend: widget.backend, version: _overview.version),
+        SettingsPage.power => PowerPage(backend: widget.backend),
+        SettingsPage.log => LogPage(backend: widget.backend),
+        SettingsPage.ai => AiPage(backend: widget.backend),
+        SettingsPage.android => AndroidPage(backend: widget.backend),
+        SettingsPage.system => SystemPage(backend: widget.backend, now: widget.now),
+      };
 
   @override
   Widget build(BuildContext context) {
+    final page = _page;
     return Scaffold(
-      body: AnimatedBuilder(
-        animation: c,
-        builder: (context, _) => EscaBackground(
-          tint: EscaColors.info,
-          child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(40, 32, 40, 0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  EscaTopBar(
-                    icon: Icons.settings_rounded,
+      body: EscaAppFrame(
+        app: 'Settings',
+        status: widget.status,
+        now: widget.now,
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 150),
+          child: page == null
+              ? KeyedSubtree(key: const ValueKey('overview'), child: _overviewBody(context))
+              : Row(key: const ValueKey('pages'), crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  EscaRail(
                     title: 'Settings',
-                    subtitle: 'Network and connected devices',
-                    color: EscaColors.info,
-                    onBack: widget.onBack,
-                  ),
-                  if (!c.available) ...[
-                    const SizedBox(height: 20),
-                    const FaultBanner(
-                      message: 'The settings service (esca-settingsd) is not running; nothing here can be changed until it is.',
+                    items: [for (final p in SettingsPage.values) pageTitles[p]!],
+                    selected: page.index,
+                    onSelect: (i) => setState(() => _page = SettingsPage.values[i]),
+                    footer: Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: () => setState(() => _page = null),
+                        child: Text('‹ All settings', style: TextStyle(color: EscaTokens.of(context).blue2)),
+                      ),
                     ),
-                  ],
-                  const SizedBox(height: 28),
+                  ),
                   Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(width: 330, child: _Sidebar(controller: c)),
-                        const SizedBox(width: 32),
-                        Expanded(
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.only(bottom: 40),
-                            child: Align(
-                              alignment: Alignment.topLeft,
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 1240),
-                                child: AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 180),
-                                  child: KeyedSubtree(
-                                    key: ValueKey(c.section),
-                                    child: switch (c.section) {
-                                      SettingsSection.wifi => WifiPage(controller: c),
-                                      SettingsSection.ethernet => EthernetPage(controller: c),
-                                      SettingsSection.bluetooth => BluetoothPage(controller: c),
-                                    },
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(28, 24, 28, 24),
+                      child: KeyedSubtree(key: ValueKey('page-$page'), child: _pageBody(page)),
                     ),
                   ),
-                ],
+                ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _overviewBody(BuildContext context) {
+    final t = EscaTokens.of(context);
+    final q = _query.trim().toLowerCase();
+    final pages = SettingsPage.values
+        .where((p) => q.isEmpty || pageTitles[p]!.toLowerCase().contains(q) || pageWords[p]!.contains(q))
+        .toList();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 24),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          const Text('Settings', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
+          const Spacer(),
+          SizedBox(
+            width: 360,
+            child: TextField(
+              onChanged: (v) => setState(() => _query = v),
+              style: const TextStyle(fontSize: 15),
+              decoration: InputDecoration(
+                hintText: 'Search settings',
+                hintStyle: TextStyle(color: t.muted),
+                prefixIcon: Icon(Icons.search, color: t.muted),
+                filled: true,
+                fillColor: t.card,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: t.line2)),
+                enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: t.line2)),
               ),
             ),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _Sidebar extends StatelessWidget {
-  const _Sidebar({required this.controller});
-
-  final SettingsController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = controller;
-    final w = c.wifi, e = c.ethernet, b = c.bluetooth;
-    final wifiStatus = !w.present
-        ? 'Not available'
-        : !w.enabled
-            ? 'Off'
-            : c.joining != null
-                ? 'Connecting…'
-                : w.connected
-                    ? w.network!.ssid
-                    : 'Not connected';
-    final ethStatus = !e.present
-        ? 'Not available'
-        : e.link.online
-            ? (e.link.ipv4.isEmpty ? 'Connected' : e.link.ipv4)
-            : e.link.carrier
-                ? 'Getting an address…'
-                : 'Cable unplugged';
-    final btConnected = c.pairedDevices.where((d) => d.connected).length;
-    final btStatus = !b.present
-        ? 'Not available'
-        : !b.powered
-            ? 'Off'
-            : btConnected > 0
-                ? '$btConnected connected'
-                : 'On';
-
-    return ListView(
-      children: [
-        _NavItem(
-          icon: Icons.wifi_rounded,
-          color: EscaColors.info,
-          title: 'Wi-Fi',
-          status: wifiStatus,
-          active: w.connected,
-          selected: c.section == SettingsSection.wifi,
-          onTap: () => c.select(SettingsSection.wifi),
-        ),
-        _NavItem(
-          icon: Icons.settings_ethernet_rounded,
-          color: EscaColors.accent,
-          title: 'Ethernet',
-          status: ethStatus,
-          active: e.link.online,
-          selected: c.section == SettingsSection.ethernet,
-          onTap: () => c.select(SettingsSection.ethernet),
-        ),
-        _NavItem(
-          icon: Icons.bluetooth_rounded,
-          color: EscaColors.violet,
-          title: 'Bluetooth',
-          status: btStatus,
-          active: btConnected > 0,
-          selected: c.section == SettingsSection.bluetooth,
-          onTap: () => c.select(SettingsSection.bluetooth),
-        ),
-      ],
-    );
-  }
-}
-
-class _NavItem extends StatelessWidget {
-  const _NavItem({
-    required this.icon,
-    required this.color,
-    required this.title,
-    required this.status,
-    required this.active,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final Color color;
-  final String title;
-  final String status;
-  final bool active;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: EscaCard(
-        onTap: onTap,
-        padding: const EdgeInsets.all(16),
-        color: selected ? EscaColors.surfaceHigh : EscaColors.surface,
-        highlight: selected ? color.withValues(alpha: 0.7) : null,
-        child: Row(
+        ]),
+        const SizedBox(height: 20),
+        GridView.count(
+          crossAxisCount: 4,
+          shrinkWrap: true,
+          mainAxisSpacing: 14,
+          crossAxisSpacing: 14,
+          childAspectRatio: 2.7,
+          physics: const NeverScrollableScrollPhysics(),
           children: [
-            IconBadge(icon: icon, color: color, size: 44),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: text.titleMedium),
-                  const SizedBox(height: 3),
-                  Row(children: [
-                    if (active) ...[const PulseDot(color: EscaColors.good, pulsing: false, size: 7), const SizedBox(width: 7)],
-                    Expanded(child: Text(status, style: text.bodySmall, overflow: TextOverflow.ellipsis)),
-                  ]),
-                ],
+            for (final p in pages)
+              Material(
+                color: t.card,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: BorderSide(color: t.line)),
+                child: InkWell(
+                  onTap: () => setState(() => _page = p),
+                  borderRadius: BorderRadius.circular(14),
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.center, children: [
+                      Text(pageTitles[p]!, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 6),
+                      Text(_overview.lines[p] ?? '…',
+                          maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: t.muted)),
+                    ]),
+                  ),
+                ),
               ),
-            ),
-            Icon(Icons.chevron_right_rounded, color: selected ? color : EscaColors.textFaint),
           ],
         ),
-      ),
+        if (pages.isEmpty) const Padding(padding: EdgeInsets.all(20), child: EscaNote('No setting matches', size: 15)),
+      ]),
     );
   }
 }

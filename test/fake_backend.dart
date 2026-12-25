@@ -1,263 +1,160 @@
-// esca-settingsd in memory: a board with Wi-Fi, Ethernet and Bluetooth,
-// for the controller tests and the screenshots.
-
 import 'dart:async';
 
-import 'package:esca_settings/settings_backend.dart';
+import 'package:esca_settings/backend.dart';
+import 'package:esca_settings/kit/kit.dart';
 
-class FakeSettingsBackend implements SettingsBackend {
-  FakeSettingsBackend({this.reachable = true});
-
-  bool reachable;
+/// The services as a fixed set of answers, recording what is asked of them.
+class FakeBackend implements SettingsBackend {
   final calls = <String>[];
+  final changed$ = StreamController<void>.broadcast();
+  final found$ = StreamController<BleDevice>.broadcast();
 
-  // Wi-Fi
-  bool wifiOn = true;
-  String? connectedSsid = 'ESCA-Lab';
-  final passwords = <String, String>{'ESCA-Lab': 'escalab2026', 'Home 5G': 'homepassword'};
-  var aps = <AccessPoint>[
-    const AccessPoint(ssid: 'ESCA-Lab', bssid: 'DC:A6:32:11:22:33', signal: 86, band: '5 GHz', security: 'wpa2/wpa3', saved: true),
-    const AccessPoint(ssid: 'Home 5G', bssid: 'A4:91:B1:00:00:01', signal: 64, band: '5 GHz', security: 'wpa2', saved: true),
-    const AccessPoint(ssid: 'Cafe Sparc', signal: 52, band: '2.4 GHz', security: 'open'),
-    const AccessPoint(ssid: 'VNPT-Tang3', signal: 38, band: '2.4 GHz', security: 'wpa2'),
-    const AccessPoint(ssid: 'Office Guest', signal: 21, band: '2.4 GHz', security: 'wpa3'),
+  List<LanPort> ports = const [
+    LanPort(iface: 'eth0', carrier: true, speedMbps: 1000, addresses: ['10.42.0.54/24'], gateway: '10.42.0.1', uplink: true),
+    LanPort(iface: 'eth1', carrier: true, speedMbps: 100, isStatic: true, staticAddress: '192.168.10.2/24', role: 'cameras'),
+    LanPort(iface: 'eth2'),
+    LanPort(iface: 'eth3'),
   ];
-  IpConfig wifiIp = const IpConfig();
-
-  // Ethernet
-  bool cable = true;
-  IpConfig ethIp = const IpConfig(isStatic: true, address: '192.168.0.101/24', gateway: '192.168.0.1', dns: ['192.168.0.1']);
-
-  // Bluetooth
-  bool btOn = true;
-  bool discoverable = false;
-  bool discovering = true;
-  var btDevices = <BluetoothDevice>[
-    const BluetoothDevice(address: '00:1B:66:AA:BB:01', name: 'Sennheiser Momentum 4', icon: 'audio-headset', paired: true, connected: true),
-    const BluetoothDevice(address: '00:1B:66:AA:BB:02', name: 'Logitech K380', icon: 'input-keyboard', paired: true),
-    const BluetoothDevice(address: '00:1B:66:AA:BB:03', name: 'Pixel 9', icon: 'phone', rssi: -52),
-    const BluetoothDevice(address: '00:1B:66:AA:BB:04', name: 'JBL Flip 6', icon: 'audio-card', rssi: -68),
-    const BluetoothDevice(address: '00:1B:66:AA:BB:05', name: 'Mi Band 8', icon: 'watch', rssi: -81),
-    const BluetoothDevice(address: '00:1B:66:AA:BB:06', name: '00-1B-66-AA-BB-06', named: false, rssi: -90),
+  Map<String, Object?>? modemState = const {'present': false};
+  BtAdapter bt = const BtAdapter(present: true, powered: true, name: 'hci0', address: '00:1A:7D:DA:71:13');
+  List<BleDevice> ble = const [
+    BleDevice('C4:7C:8D:6A:11:02', 'Temp sensor · Line 2', -58, true),
+    BleDevice('3C:71:BF:00:12:34', '', -61, false),
   ];
-
-  final _wifiChanged = StreamController<void>.broadcast();
-  final _networksChanged = StreamController<void>.broadcast();
-  final _ethChanged = StreamController<void>.broadcast();
-  final _btChanged = StreamController<void>.broadcast();
-  final _devicesChanged = StreamController<void>.broadcast();
-  final _pairing = StreamController<PairingRequest>.broadcast();
-
-  void emitPairing(PairingRequest r) => _pairing.add(r);
-  void finishScan() => _networksChanged.add(null);
-
-  Future<void> _check(String call) async {
-    calls.add(call);
-    if (!reachable) throw StateError('no bus');
-  }
-
-  LinkInfo get _wifiLink => connectedSsid == null
-      ? const LinkInfo(present: true, operState: 'no-carrier', mac: 'DC:A6:32:7E:51:0C')
-      : const LinkInfo(
-          present: true,
-          operState: 'routable',
-          carrier: true,
-          mac: 'DC:A6:32:7E:51:0C',
-          addresses: ['192.168.1.37/24'],
-          gateway: '192.168.1.1',
-          dns: ['192.168.1.1', '8.8.8.8']);
-
-  @override
-  Future<WifiState> wifiState() async {
-    await _check('wifiState');
-    final net = connectedSsid == null
-        ? null
-        : aps.firstWhere((a) => a.ssid == connectedSsid).let((a) =>
-            AccessPoint(ssid: a.ssid, bssid: a.bssid, signal: a.signal, band: a.band, security: a.security, saved: true, connected: true));
-    return WifiState(
-        present: true,
-        enabled: wifiOn,
-        state: wifiOn && net != null ? 'connected' : 'disconnected',
-        network: wifiOn ? net : null,
-        link: _wifiLink,
-        ipConfig: wifiIp);
-  }
-
-  @override
-  Future<List<AccessPoint>> wifiNetworks() async {
-    await _check('wifiNetworks');
-    if (!wifiOn) return const [];
-    return [
-      for (final a in aps)
-        AccessPoint(
-            ssid: a.ssid,
-            bssid: a.bssid,
-            signal: a.signal,
-            band: a.band,
-            security: a.security,
-            saved: a.saved,
-            connected: a.ssid == connectedSsid)
-    ];
-  }
+  CloudStatus? cloudStatus = const CloudStatus(phase: 'online', deviceId: 'esca-dxu-0003-49d1', connected: true, registered: true);
+  Map<String, double> healthNow = const {
+    'tj_c': 58,
+    'vdd_in_mw': 14200,
+    'cpu_load_pct': 22,
+    'gpu_load_pct': 31,
+    'mem_free_mb': 3174,
+    'mem_total_mb': 7620,
+  };
+  GuardLevel? guard = GuardLevel.normal;
+  List<String> modes = const ['25W', '15W', '7W'];
+  String? mode = '25W';
+  List<LogEntry> entries = [
+    LogEntry(5, DateTime(2026, 11, 23, 14, 42), 'guard', 'deny', const {'action': 'relay.on', 'target': 'heater', 'reason': 'board at L2'}),
+    LogEntry(4, DateTime(2026, 11, 23, 14, 41), 'guard', 'level', const {'level': 2, 'previous': 1, 'reasons': ['tj-shed']}),
+    LogEntry(3, DateTime(2026, 11, 23, 14, 30), 'guard', 'level', const {'level': 1, 'previous': 0, 'reasons': ['tj-rising']}),
+    LogEntry(2, DateTime(2026, 11, 23, 9, 12), 'android', 'fault', const {'message': 'SystemUI crashed on first start · session restarted'}),
+    LogEntry(1, DateTime(2026, 11, 20, 8, 0), 'cloud', 'update', const {'version': '2026.11.1', 'type': 'image', 'result': 'OK'}),
+  ];
+  AiSummary aiNow = const AiSummary(
+    models: [
+      ModelInfo(name: 'detector-yolox', state: 'loaded', preferred: 'TENSORRT', loaded: 'TENSORRT', bytes: 36 << 20),
+      ModelInfo(name: 'abnet', state: 'registered', preferred: 'TENSORRT'),
+      ModelInfo(name: 'ssd-mobilenet', state: 'registered', preferred: 'CPU', bytes: 6 << 20),
+    ],
+    tensorrt: '10.16.2',
+    gpuGrantedPct: 60,
+    boards: 2,
+    offload: 1,
+    aiServer: 'ready',
+  );
+  AndroidInfo androidNow = const AndroidInfo(state: 'ready', rssMb: 3990, packages: [
+    ('com.google.android.apps.maps', 'Maps'),
+    ('com.android.vending', 'Google Play Store'),
+    ('com.google.android.googlequicksearchbox', 'Google'),
+  ]);
+  SystemInfo sys = SystemInfo(
+    time: DateTime(2026, 11, 23, 14, 32),
+    timezone: 'Asia/Ho_Chi_Minh',
+    ntp: true,
+    synced: true,
+    hostname: 'esca-dxu-0003',
+    board: 'CONTEC DX-U2100',
+    module: 'p3768-0000+p3767-0003',
+    version: '2026.11.1',
+    l4t: 'R39.2.1',
+    kernel: '6.8.12',
+  );
+  Map<String, Object?> prefs = {'ui.theme': 'dark', 'ui.brightness': 80, 'android.idle_stop': true, 'android.autostart': false};
 
   @override
-  Future<void> wifiSetEnabled(bool on) async {
-    await _check('wifiSetEnabled($on)');
-    wifiOn = on;
-  }
-
+  Future<List<LanPort>> lanPorts() async => ports;
   @override
-  Future<void> wifiScan() => _check('wifiScan');
-
+  Future<Map<String, Object?>?> modem() async => modemState;
   @override
-  Future<void> wifiConnect(String ssid, String passphrase, {bool hidden = false}) async {
-    await _check('wifiConnect($ssid)');
-    final ap = aps.where((a) => a.ssid == ssid).firstOrNull;
-    if (ap == null && !hidden) throw const SettingsError('Timeout', 'no answer from the network');
-    final saved = ap?.saved ?? false;
-    final secured = ap?.secured ?? passphrase.isNotEmpty;
-    if (secured && !(saved && passphrase.isEmpty) && passwords[ssid] != passphrase) {
-      throw const SettingsError('WrongPassword', 'the password is not right');
-    }
-    connectedSsid = ssid;
-    aps = [for (final a in aps) a.ssid == ssid ? AccessPoint(ssid: a.ssid, signal: a.signal, band: a.band, security: a.security, saved: true) : a];
-  }
-
+  Future<void> setLinkConfig(String iface, Map<String, Object?> config) async => calls.add('link $iface $config');
   @override
-  Future<void> wifiDisconnect() async {
-    await _check('wifiDisconnect');
-    connectedSsid = null;
-  }
-
+  Future<void> confirmLink(String iface) async => calls.add('confirm $iface');
   @override
-  Future<void> wifiForget(String ssid) async {
-    await _check('wifiForget($ssid)');
-    if (connectedSsid == ssid) connectedSsid = null;
-    aps = [for (final a in aps) a.ssid == ssid ? AccessPoint(ssid: a.ssid, signal: a.signal, band: a.band, security: a.security) : a];
-  }
-
+  Future<BtAdapter> adapter() async => bt;
   @override
-  Future<void> wifiSetIpConfig(IpConfig config) async {
-    await _check('wifiSetIpConfig');
-    wifiIp = config;
-  }
-
+  Future<void> setPowered(bool on) async => calls.add('powered $on');
   @override
-  Future<EthernetState> ethernetState() async {
-    await _check('ethernetState');
-    return EthernetState(
-      present: true,
-      link: cable
-          ? const LinkInfo(
-              present: true,
-              operState: 'routable',
-              carrier: true,
-              mac: 'DC:A6:32:7E:51:0B',
-              addresses: ['192.168.0.101/24'],
-              gateway: '192.168.0.1',
-              dns: ['192.168.0.1'],
-              speedMbps: 1000)
-          : const LinkInfo(present: true, operState: 'no-carrier', mac: 'DC:A6:32:7E:51:0B'),
-      ipConfig: ethIp,
-    );
+  Future<List<BleDevice>> bleDevices() async => ble;
+  @override
+  Future<void> bleScan(bool on) async => calls.add('scan $on');
+  @override
+  Stream<BleDevice> get bleFound => found$.stream;
+  @override
+  Future<void> blePair(String address) async => calls.add('pair $address');
+  @override
+  Future<void> bleForget(String address) async => calls.add('forget $address');
+  @override
+  Future<void> openPhoneSetup(int seconds) async => calls.add('setup $seconds');
+  @override
+  Future<CloudStatus?> cloud() async => cloudStatus;
+  @override
+  Future<void> startOnboarding() async => calls.add('onboard');
+  @override
+  Future<void> forgetCloud() async => calls.add('forget-cloud');
+  @override
+  Future<Map<String, double>> health() async => healthNow;
+  @override
+  Future<List<Sample>> history(String metric, Duration span) async => [
+        for (var i = 0; i < 24; i++)
+          (DateTime(2026, 11, 22, 15).add(Duration(hours: i)), metric == 'tj_c' ? 50.0 + (i % 6) * 3 : 9000.0 + i * 200),
+      ];
+  @override
+  Future<GuardLevel?> level() async => guard;
+  @override
+  Future<List<String>> powerModes() async => modes;
+  @override
+  Future<String?> powerMode() async => mode;
+  @override
+  Future<void> setPowerMode(String name) async => calls.add('mode $name');
+  @override
+  Future<List<LogEntry>> log({String? kind, Duration span = const Duration(days: 7), int limit = 200}) async =>
+      entries.where((e) => kind == null || e.kind == kind).toList();
+  @override
+  Future<String> exportLog(String target) async {
+    calls.add('export $target');
+    return '/media/usb/esca-events-1.jsonl';
   }
 
   @override
-  Future<void> ethernetSetIpConfig(IpConfig config) async {
-    await _check('ethernetSetIpConfig');
-    if (config.isStatic && !config.address.contains('/')) {
-      throw const SettingsError('InvalidArgument', 'the address needs a prefix length');
-    }
-    ethIp = config;
+  Future<AiSummary> ai() async => aiNow;
+  @override
+  Future<void> unloadModel(String name) async => calls.add('unload $name');
+  @override
+  Future<void> refreshModels() async => calls.add('refresh');
+  @override
+  Future<AndroidInfo> android() async => androidNow;
+  @override
+  Future<void> androidStart() async => calls.add('android start');
+  @override
+  Future<void> androidStop() async => calls.add('android stop');
+  @override
+  Future<SystemInfo> system() async => sys;
+  @override
+  Future<void> setTimezone(String zone) async => calls.add('tz $zone');
+  @override
+  Future<void> setNtp(bool on) async => calls.add('ntp $on');
+  @override
+  Future<void> restart() async => calls.add('restart');
+  @override
+  Future<Map<String, Object?>> preferences() async => prefs;
+  @override
+  Future<void> setPreference(String key, Object value) async {
+    calls.add('pref $key=$value');
+    prefs = {...prefs, key: value};
   }
 
   @override
-  Future<BluetoothState> bluetoothState() async {
-    await _check('bluetoothState');
-    return BluetoothState(
-        present: true, name: 'esca-board', address: 'DC:A6:32:7E:51:0D', powered: btOn, discoverable: discoverable, discovering: discovering);
-  }
-
-  @override
-  Future<List<BluetoothDevice>> bluetoothDevices() async {
-    await _check('bluetoothDevices');
-    return btOn ? btDevices : btDevices.where((d) => d.paired).toList();
-  }
-
-  @override
-  Future<void> bluetoothSetPowered(bool on) async {
-    await _check('bluetoothSetPowered($on)');
-    btOn = on;
-  }
-
-  @override
-  Future<void> bluetoothSetDiscoverable(bool on) async {
-    await _check('bluetoothSetDiscoverable($on)');
-    discoverable = on;
-  }
-
-  @override
-  Future<void> bluetoothStartDiscovery() async {
-    await _check('bluetoothStartDiscovery');
-    discovering = true;
-  }
-
-  @override
-  Future<void> bluetoothStopDiscovery() async {
-    await _check('bluetoothStopDiscovery');
-    discovering = false;
-  }
-
-  BluetoothDevice _with(BluetoothDevice d, {bool? paired, bool? connected}) => BluetoothDevice(
-      address: d.address, name: d.name, named: d.named, icon: d.icon, paired: paired ?? d.paired, connected: connected ?? d.connected, rssi: d.rssi);
-
-  void _update(String address, BluetoothDevice Function(BluetoothDevice) f) =>
-      btDevices = [for (final d in btDevices) d.address == address ? f(d) : d];
-
-  @override
-  Future<void> bluetoothPair(String address) async {
-    await _check('bluetoothPair($address)');
-    _update(address, (d) => _with(d, paired: true, connected: true));
-  }
-
-  @override
-  Future<void> bluetoothConnect(String address) async {
-    await _check('bluetoothConnect($address)');
-    _update(address, (d) => _with(d, connected: true));
-  }
-
-  @override
-  Future<void> bluetoothDisconnect(String address) async {
-    await _check('bluetoothDisconnect($address)');
-    _update(address, (d) => _with(d, connected: false));
-  }
-
-  @override
-  Future<void> bluetoothRemove(String address) async {
-    await _check('bluetoothRemove($address)');
-    btDevices = btDevices.where((d) => d.address != address).toList();
-  }
-
-  @override
-  Future<void> bluetoothAnswer(String address, bool accept, String value) => _check('bluetoothAnswer($address,$accept,$value)');
-
-  @override
-  Stream<void> get wifiChanged => _wifiChanged.stream;
-  @override
-  Stream<void> get wifiNetworksChanged => _networksChanged.stream;
-  @override
-  Stream<void> get ethernetChanged => _ethChanged.stream;
-  @override
-  Stream<void> get bluetoothChanged => _btChanged.stream;
-  @override
-  Stream<void> get bluetoothDevicesChanged => _devicesChanged.stream;
-  @override
-  Stream<PairingRequest> get pairingRequests => _pairing.stream;
-
+  Stream<void> get changed => changed$.stream;
   @override
   Future<void> dispose() async {}
-}
-
-extension<T> on T {
-  R let<R>(R Function(T) f) => f(this);
 }

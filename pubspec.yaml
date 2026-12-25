@@ -1,7 +1,7 @@
 name: esca_settings
-description: ESCA Settings -- Wi-Fi, Ethernet and Bluetooth, more to come.
+description: "ESCA Settings: network, Bluetooth and BLE, cloud and updates, power and thermal, log, AI and models, Android and system."
 publish_to: none
-version: 0.1.0
+version: 0.2.0
 
 environment:
   sdk: ">=3.6.0 <4.0.0"
